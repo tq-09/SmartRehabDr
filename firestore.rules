@@ -1,0 +1,230 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ==========================================
+    // 1. دوال مساعدة عامة (Helper Functions)
+    // ==========================================
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isUid(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function role() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        ? currentUserDoc().data.role
+        : null;
+    }
+
+    function isAdmin() { return role() == 'admin'; }
+    function isDoctor() { return role() == 'doctor' && currentUserDoc().data.status == 'Active'; }
+    function isPatient() { return role() == 'patient'; }
+
+    function isDoctorForPatient(patientId) {
+      return isDoctor()
+        && exists(/databases/$(database)/documents/users/$(patientId))
+        && get(/databases/$(database)/documents/users/$(patientId)).data.doctorId == request.auth.uid;
+    }
+
+    function patientDoctorId() {
+      return isPatient() && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.doctorId
+        : null;
+    }
+
+    // ==========================================
+    // 2. دوال التحقق من البيانات (Data Validation)
+    // ==========================================
+    function validPlan(data) {
+      return data.patientId is string
+        && data.doctorId is string
+        && data.exerciseRefId is string
+        && data.customTargetAngle is number
+        && data.customReps is number
+        && data.customSets is number
+        && data.customDurationSec is number
+        && data.isActive is bool;
+    }
+
+    function validPerformance(data) {
+      return data.achievedReps is number
+        && data.targetReps is number
+        && data.achievedSets is number
+        && data.targetSets is number
+        && data.maxAngleReached is number
+        && data.durationSeconds is number
+        && data.accuracyScore is number;
+    }
+
+    function validSession(data) {
+      return data.keys().hasOnly([
+          'patientId', 'planId', 'exerciseRefId', 'date', 
+          'createdAt', 'painLevel', 'accuracyScore', 'performance'
+        ])
+        && data.patientId is string
+        && data.planId is string
+        && data.exerciseRefId is string
+        && data.date is timestamp
+        && data.createdAt is timestamp
+        && data.painLevel is number
+        && data.painLevel >= 0 && data.painLevel <= 10
+        && data.accuracyScore is number
+        && validPerformance(data.performance);
+    }
+
+    function validDoctorInvite(data) {
+      return data.doctorId is string
+        && data.doctorName is string
+        && data.clinicId is string
+        && data.clinicName is string
+        && data.city is string
+        && data.isActive is bool;
+    }
+
+    function validProfileImageField(data) {
+      return !data.keys().hasAny(['profileImage'])
+        || (data.profileImage is string && data.profileImage.size() <= 500000);
+    }
+
+    // --- دوال التحقق من الإشعارات المدمجة ---
+    function validNotification(data) {
+      return data.keys().hasAll(['recipientId', 'recipientRole', 'type', 'title', 'body', 'read', 'createdBy', 'createdAt'])
+        && data.recipientId is string
+        && data.recipientRole in ['doctor', 'patient']
+        && data.type in ['exercise_added', 'daily_reminder', 'session_completed']
+        && data.title is string
+        && data.body is string
+        && data.read is bool
+        && data.createdBy is string
+        && data.createdAt is timestamp
+        && data.title.size() <= 200
+        && data.body.size() <= 500;
+    }
+
+    function canCreateNotification(data) {
+      return validNotification(data) && (
+        isAdmin()
+        // الطبيب يرسل إشعار للمريض عند إضافة تمرين
+        || (isDoctor()
+          && data.type == 'exercise_added'
+          && data.recipientRole == 'patient'
+          && data.createdBy == request.auth.uid
+          && isDoctorForPatient(data.recipientId))
+        // المريض يرسل إشعار لطبيبه عند إنهاء الجلسة
+        || (isPatient()
+          && data.type == 'session_completed'
+          && data.recipientRole == 'doctor'
+          && data.createdBy == request.auth.uid
+          && data.recipientId == patientDoctorId())
+        // النظام ينشئ إشعار تذكير يومي للمريض (باسم المريض نفسه)
+        || (isPatient()
+          && data.type == 'daily_reminder'
+          && data.recipientRole == 'patient'
+          && data.createdBy == request.auth.uid
+          && data.recipientId == request.auth.uid)
+      );
+    }
+
+    // ==========================================
+    // 3. قواعد المجموعات (Collection Rules)
+    // ==========================================
+
+    // --- مجموعة المستخدمين ---
+    match /users/{uid} {
+      allow read: if isUid(uid) 
+        || isAdmin() 
+        || (isDoctor() && resource.data.role == 'patient' && resource.data.doctorId == request.auth.uid);
+
+      allow create: if (signedIn() && isUid(uid) && request.resource.data.role == 'patient' && !request.resource.data.keys().hasAny(['medicalCondition']))
+        || (signedIn() && isUid(uid) && request.resource.data.role == 'doctor' && request.resource.data.status == 'pendingApproval')
+        || (isAdmin() && request.resource.data.role in ['patient', 'doctor', 'admin']);
+
+      allow update: if isAdmin()
+        || (isUid(uid) && request.resource.data.role == resource.data.role 
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['medicalCondition']) 
+            && validProfileImageField(request.resource.data))
+        || (isDoctor() && resource.data.role == 'patient' && resource.data.doctorId == request.auth.uid 
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['medicalCondition']));
+
+      allow delete: if isAdmin();
+    }
+
+    // --- مكتبة التمارين ---
+    match /exercises_library/{docId} {
+      allow read: if signedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // --- أكواد دعوة الأطباء للمرضى ---
+    match /doctor_invites/{inviteCode} {
+      allow read: if signedIn();
+      allow create: if (isAdmin() && validDoctorInvite(request.resource.data))
+        || (isDoctor() && request.resource.data.doctorId == request.auth.uid && validDoctorInvite(request.resource.data));
+      allow update: if (isAdmin() && validDoctorInvite(request.resource.data))
+        || (isDoctor() && resource.data.doctorId == request.auth.uid && request.resource.data.doctorId == resource.data.doctorId && validDoctorInvite(request.resource.data));
+      allow delete: if isAdmin() || (isDoctor() && resource.data.doctorId == request.auth.uid);
+    }
+
+    // --- الخطط العلاجية ---
+    match /exercise_plans/{planId} {
+      allow read: if isAdmin()
+        || (isDoctor() && resource.data.doctorId == request.auth.uid)
+        || (isPatient() && resource.data.patientId == request.auth.uid);
+
+      allow create: if isDoctor() && request.resource.data.doctorId == request.auth.uid
+        && isDoctorForPatient(request.resource.data.patientId)
+        && validPlan(request.resource.data);
+
+      allow update: if isAdmin() 
+        || (isDoctor() && resource.data.doctorId == request.auth.uid 
+            && request.resource.data.doctorId == resource.data.doctorId
+            && validPlan(request.resource.data));
+
+      allow delete: if isAdmin() || (isDoctor() && resource.data.doctorId == request.auth.uid);
+    }
+
+    // --- سجل الجلسات ---
+    match /therapy_sessions/{sessionId} {
+      allow read: if isAdmin()
+        || (isPatient() && resource.data.patientId == request.auth.uid)
+        || isDoctorForPatient(resource.data.patientId);
+
+      allow create: if isPatient()
+        && request.resource.data.patientId == request.auth.uid
+        && validSession(request.resource.data)
+        && exists(/databases/$(database)/documents/exercise_plans/$(request.resource.data.planId))
+        && get(/databases/$(database)/documents/exercise_plans/$(request.resource.data.planId)).data.patientId == request.auth.uid
+        && get(/databases/$(database)/documents/exercise_plans/$(request.resource.data.planId)).data.exerciseRefId == request.resource.data.exerciseRefId;
+
+      allow update: if isPatient()
+        && resource.data.patientId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['painLevel'])
+        && request.resource.data.painLevel is number
+        && request.resource.data.painLevel >= 0 && request.resource.data.painLevel <= 10;
+
+      allow delete: if isAdmin();
+    }
+
+    // --- الإشعارات (الموحدة للطبيب والمريض) ---
+    match /notifications/{notificationId} {
+      allow read: if isAdmin() || (signedIn() && resource.data.recipientId == request.auth.uid);
+
+      allow create: if canCreateNotification(request.resource.data);
+
+      allow update: if isAdmin()
+        || (signedIn()
+          && resource.data.recipientId == request.auth.uid
+          && request.resource.data.recipientId == resource.data.recipientId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt']));
+
+      allow delete: if isAdmin();
+    }
+  }
+}
